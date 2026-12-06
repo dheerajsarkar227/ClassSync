@@ -1,0 +1,19 @@
+{
+  "name": "classsync",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Role-based college assignment, lab manual, timetable, and attendance tracker with Firebase sync and Capacitor Android APK support.",
+  "scripts": {
+    "build:web": "node scripts/prepare-www.mjs",
+    "cap:add:android": "npm run build:web && npx cap add android",
+    "cap:sync": "npm run build:web && npx cap sync android",
+    "cap:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/cli": "^6.1.2"
+  }
+}

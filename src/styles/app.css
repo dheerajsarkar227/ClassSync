@@ -1,0 +1,72 @@
+/* ClassSync Micro-animations & Modern Polish */
+@keyframes csFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes csToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes csMicPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(239, 68, 68, 0);
+  }
+}
+
+.cs-animate-in {
+  animation: csFadeSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cs-toast-in {
+  animation: csToastIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cs-mic-active {
+  animation: csMicPulse 1.4s ease-in-out infinite;
+}
+
+/* Hide horizontal scrollbar on filter chips while keeping smooth touch scroll */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Native <dialog> backdrop and transition */
+dialog.cs-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+dialog.cs-dialog[open] {
+  animation: csFadeSlideUp 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-animate-in,
+  .cs-toast-in,
+  .cs-mic-active,
+  dialog.cs-dialog[open] {
+    animation: none !important;
+    transition: none !important;
+  }
+}

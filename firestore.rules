@@ -1,0 +1,427 @@
+rules_version = '2';
+
+// ============================================================================
+// Assumed Data Model (ClassSync v2)
+// ============================================================================
+//
+// 1. Collection: classCodes/{code}
+//    Document ID: Uppercase class code (e.g., "CSE-G1-842"), 3..40 chars [A-Z0-9_-]
+//    Fields:
+//      - classId: string (required, 1..128, immutable on update)
+//      - department: string (required, 1..100)
+//      - academicYear: string (required, 1..30)
+//      - semester: string (required, 1..40)
+//      - section: string (required, 1..30)
+//      - professorName: string (required, 1..80)
+//      - ownerUid: string (required, 1..128, must equal request.auth.uid on create, immutable)
+//
+// 2. Collection: classrooms/{classId}
+//    Document ID: Classroom ID
+//    Fields:
+//      - classCode: string (required, 3..40, [A-Z0-9_-])
+//      - department: string (required, 1..100)
+//      - academicYear: string (required, 1..30)
+//      - semester: string (required, 1..40)
+//      - section: string (required, 1..30)
+//      - professorUid: string (required, 1..128, must equal request.auth.uid on create, immutable)
+//      - professorName: string (required, 1..80)
+//      - subjects: list (required, max 30 items)
+//      - timetable: map (required, max 20 keys)
+//      - createdAt: timestamp or ISO-8601 string (required, immutable on update)
+//      - updatedAt: timestamp or ISO-8601 string (required)
+//
+// 3. Subcollection: classrooms/{classId}/members/{uid}
+//    Document ID: Member Firebase Auth UID (must equal uid field)
+//    Fields (contains PII - never exposed to other students):
+//      - uid: string (required, == {uid}, immutable)
+//      - name: string (required, 1..80)
+//      - rollNumber: string (required, 1..30)
+//      - email: string (required, valid email, 3..254)
+//      - status: string (required, 'pending' | 'approved' | 'rejected')
+//      - role: string (required, 'student' | 'cr')
+//      - requestedAt: timestamp or ISO-8601 string (required, immutable on update)
+//      - updatedAt: timestamp or ISO-8601 string (required)
+//
+// 4. Subcollection: classrooms/{classId}/members/{uid}/personal/{docId}
+//    Document ID: Personal state document ID
+//    Fields:
+//      - completedTaskIds: list (optional, max 1000 items)
+//      - attendanceBySubject: map (optional, max 30 keys)
+//      - updatedAt: timestamp or ISO-8601 string (optional)
+//
+// 5. Subcollection: classrooms/{classId}/tasks/{taskId}
+//    Document ID: Task ID
+//    Fields:
+//      - subjectId: string (required, 1..64)
+//      - type: string (required, 'assignment' | 'lab-manual' | 'practical' | 'notice')
+//      - title: string (required, 1..160)
+//      - steps: list (required, max 3 string items, each 0..300 chars)
+//      - dueAt: string (required, 0..64)
+//      - attachmentUrl: string (optional, '' or http(s) URL, max 500)
+//      - attachmentLabel: string (optional, 0..100)
+//      - postedBy: string (required, 1..80)
+//      - postedByUid: string (required, 1..128, must equal request.auth.uid on create, immutable)
+//      - createdAt: timestamp or ISO-8601 string (required, immutable on update)
+//
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ========================================================================
+    // Default Deny
+    // ========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ========================================================================
+    // Core Helper Functions
+    // ========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function validOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+             dateStr.size() >= 10 &&
+             dateStr.size() <= 40 &&
+             dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}.*$');
+    }
+
+    function isValidTimestampOrDate(val) {
+      return val is timestamp || isValidDateString(val);
+    }
+
+    function isValidClassCodeString(code) {
+      return code is string &&
+             code.size() >= 3 &&
+             code.size() <= 40 &&
+             code.matches('^[A-Z0-9_-]+$');
+    }
+
+    // ========================================================================
+    // Classroom & Role Lookup Helpers (Trusted Server State Only)
+    // ========================================================================
+
+    function classroomPath(classId) {
+      return /databases/$(database)/documents/classrooms/$(classId);
+    }
+
+    function memberPath(classId, uid) {
+      return /databases/$(database)/documents/classrooms/$(classId)/members/$(uid);
+    }
+
+    function isClassroomProfessor(classId) {
+      return isAuthenticated() &&
+             exists(classroomPath(classId)) &&
+             get(classroomPath(classId)).data.professorUid == request.auth.uid;
+    }
+
+    function isApprovedMember(classId) {
+      return isAuthenticated() &&
+             exists(classroomPath(classId)) &&
+             exists(memberPath(classId, request.auth.uid)) &&
+             get(memberPath(classId, request.auth.uid)).data.status == 'approved';
+    }
+
+    function isApprovedCR(classId) {
+      return isAuthenticated() &&
+             exists(classroomPath(classId)) &&
+             exists(memberPath(classId, request.auth.uid)) &&
+             get(memberPath(classId, request.auth.uid)).data.status == 'approved' &&
+             get(memberPath(classId, request.auth.uid)).data.role == 'cr';
+    }
+
+    // ========================================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ========================================================================
+
+    function isValidClassCode(data) {
+      let fields = [
+        'classId',
+        'department',
+        'academicYear',
+        'semester',
+        'section',
+        'professorName',
+        'ownerUid'
+      ];
+      return hasRequiredFields(fields) &&
+             hasOnlyAllowedFields(fields) &&
+             validString(data.classId, 1, 128) &&
+             validString(data.department, 1, 100) &&
+             validString(data.academicYear, 1, 30) &&
+             validString(data.semester, 1, 40) &&
+             validString(data.section, 1, 30) &&
+             validString(data.professorName, 1, 80) &&
+             validString(data.ownerUid, 1, 128);
+    }
+
+    function isValidClassroom(data) {
+      let fields = [
+        'classCode',
+        'department',
+        'academicYear',
+        'semester',
+        'section',
+        'professorUid',
+        'professorName',
+        'subjects',
+        'timetable',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+             hasOnlyAllowedFields(fields) &&
+             isValidClassCodeString(data.classCode) &&
+             validString(data.department, 1, 100) &&
+             validString(data.academicYear, 1, 30) &&
+             validString(data.semester, 1, 40) &&
+             validString(data.section, 1, 30) &&
+             validString(data.professorUid, 1, 128) &&
+             validString(data.professorName, 1, 80) &&
+             data.subjects is list &&
+             data.subjects.size() <= 30 &&
+             data.timetable is map &&
+             data.timetable.size() <= 20 &&
+             isValidTimestampOrDate(data.createdAt) &&
+             isValidTimestampOrDate(data.updatedAt);
+    }
+
+    function isValidMember(data, uid) {
+      let fields = [
+        'uid',
+        'name',
+        'rollNumber',
+        'email',
+        'status',
+        'role',
+        'requestedAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(fields) &&
+             hasOnlyAllowedFields(fields) &&
+             data.uid is string &&
+             data.uid == uid &&
+             validString(data.name, 1, 80) &&
+             validString(data.rollNumber, 1, 30) &&
+             isValidEmail(data.email) &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             data.role in ['student', 'cr'] &&
+             isValidTimestampOrDate(data.requestedAt) &&
+             isValidTimestampOrDate(data.updatedAt);
+    }
+
+    function isValidPersonalData(data) {
+      let allowed = ['completedTaskIds', 'attendanceBySubject', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+             ('completedTaskIds' in data || 'attendanceBySubject' in data) &&
+             (!('completedTaskIds' in data) ||
+              (data.completedTaskIds is list && data.completedTaskIds.size() <= 1000)) &&
+             (!('attendanceBySubject' in data) ||
+              (data.attendanceBySubject is map && data.attendanceBySubject.size() <= 30)) &&
+             (!('updatedAt' in data) || isValidTimestampOrDate(data.updatedAt));
+    }
+
+    function isValidStepsList(steps) {
+      return steps is list &&
+             steps.size() <= 3 &&
+             (steps.size() < 1 || validString(steps[0], 0, 300)) &&
+             (steps.size() < 2 || validString(steps[1], 0, 300)) &&
+             (steps.size() < 3 || validString(steps[2], 0, 300));
+    }
+
+    function isValidTask(data) {
+      let required = [
+        'subjectId',
+        'type',
+        'title',
+        'steps',
+        'dueAt',
+        'postedBy',
+        'postedByUid',
+        'createdAt'
+      ];
+      let allowed = [
+        'subjectId',
+        'type',
+        'title',
+        'steps',
+        'dueAt',
+        'attachmentUrl',
+        'attachmentLabel',
+        'postedBy',
+        'postedByUid',
+        'createdAt'
+      ];
+      return hasRequiredFields(required) &&
+             hasOnlyAllowedFields(allowed) &&
+             validString(data.subjectId, 1, 64) &&
+             data.type in ['assignment', 'lab-manual', 'practical', 'notice'] &&
+             validString(data.title, 1, 160) &&
+             isValidStepsList(data.steps) &&
+             validString(data.dueAt, 0, 64) &&
+             (!('attachmentUrl' in data) ||
+              (data.attachmentUrl is string &&
+               data.attachmentUrl.size() <= 500 &&
+               (data.attachmentUrl == '' || isValidUrl(data.attachmentUrl)))) &&
+             validOptionalString(data, 'attachmentLabel', 0, 100) &&
+             validString(data.postedBy, 1, 80) &&
+             validString(data.postedByUid, 1, 128) &&
+             isValidTimestampOrDate(data.createdAt);
+    }
+
+    // ========================================================================
+    // 1. Class Code Lookup: classCodes/{code}
+    // ========================================================================
+    match /classCodes/{code} {
+      // Signed-in users can look up a single known code; listing all codes is forbidden.
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+                       isValidClassCodeString(code) &&
+                       isValidClassCode(request.resource.data) &&
+                       request.resource.data.ownerUid == request.auth.uid;
+
+      allow update: if isAuthenticated() &&
+                       resource.data.ownerUid == request.auth.uid &&
+                       isValidClassCodeString(code) &&
+                       isValidClassCode(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['ownerUid', 'classId']);
+
+      allow delete: if isAuthenticated() &&
+                       resource.data.ownerUid == request.auth.uid;
+    }
+
+    // ========================================================================
+    // 2. Classrooms: classrooms/{classId}
+    // ========================================================================
+    match /classrooms/{classId} {
+      // Single classroom read allowed for its professor or approved members.
+      allow get: if isAuthenticated() &&
+                    (resource.data.professorUid == request.auth.uid ||
+                     isApprovedMember(classId));
+
+      // Listing classrooms is strictly scoped to classrooms owned by the querying professor.
+      allow list: if isAuthenticated() &&
+                     resource.data.professorUid == request.auth.uid;
+
+      allow create: if isAuthenticated() &&
+                       isValidClassroom(request.resource.data) &&
+                       request.resource.data.professorUid == request.auth.uid;
+
+      allow update: if isAuthenticated() &&
+                       resource.data.professorUid == request.auth.uid &&
+                       isValidClassroom(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['professorUid', 'createdAt']);
+
+      allow delete: if isAuthenticated() &&
+                       resource.data.professorUid == request.auth.uid;
+
+      // ======================================================================
+      // 3. Classroom Members: classrooms/{classId}/members/{uid}
+      // ======================================================================
+      match /members/{uid} {
+        // Student can only get their own membership doc; professor can get/list all members.
+        allow get: if isOwner(uid) || isClassroomProfessor(classId);
+        allow list: if isClassroomProfessor(classId);
+
+        // Students request to join only as 'pending' and 'student' (prevents self-escalation).
+        allow create: if isOwner(uid) &&
+                         exists(classroomPath(classId)) &&
+                         isValidMember(request.resource.data, uid) &&
+                         request.resource.data.uid == request.auth.uid &&
+                         request.resource.data.status == 'pending' &&
+                         request.resource.data.role == 'student';
+
+        // Only the classroom's professor can approve/reject or grant/revoke CR role.
+        allow update: if isClassroomProfessor(classId) &&
+                         isValidMember(request.resource.data, uid) &&
+                         areImmutableFieldsUnchanged(['uid', 'requestedAt']);
+
+        // Professor can remove a member, or a student can leave the classroom.
+        allow delete: if isOwner(uid) || isClassroomProfessor(classId);
+
+        // ====================================================================
+        // 4. Personal Progress & Attendance:
+        //    classrooms/{classId}/members/{uid}/personal/{docId}
+        // ====================================================================
+        match /personal/{docId} {
+          allow read: if isOwner(uid) &&
+                         (isApprovedMember(classId) || isClassroomProfessor(classId));
+
+          allow create, update: if isOwner(uid) &&
+                                   (isApprovedMember(classId) || isClassroomProfessor(classId)) &&
+                                   isValidPersonalData(request.resource.data);
+
+          allow delete: if isOwner(uid) &&
+                           (isApprovedMember(classId) || isClassroomProfessor(classId));
+        }
+      }
+
+      // ======================================================================
+      // 5. Classroom Tasks: classrooms/{classId}/tasks/{taskId}
+      // ======================================================================
+      match /tasks/{taskId} {
+        allow read: if isClassroomProfessor(classId) || isApprovedMember(classId);
+
+        allow create: if (isClassroomProfessor(classId) || isApprovedCR(classId)) &&
+                         isValidTask(request.resource.data) &&
+                         request.resource.data.postedByUid == request.auth.uid;
+
+        allow update: if (isClassroomProfessor(classId) ||
+                          (isApprovedCR(classId) &&
+                           resource.data.postedByUid == request.auth.uid)) &&
+                         isValidTask(request.resource.data) &&
+                         areImmutableFieldsUnchanged(['postedByUid', 'createdAt']);
+
+        allow delete: if isClassroomProfessor(classId) ||
+                         (isApprovedCR(classId) &&
+                          resource.data.postedByUid == request.auth.uid);
+      }
+    }
+  }
+}
